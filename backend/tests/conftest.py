@@ -110,10 +110,22 @@ class Clock:
         self.now += timedelta(minutes=minutes)
 
 
+PG_URL = os.getenv("TEST_DATABASE_URL", "")
+PG_TABLES = ["creators", "suppressions", "campaigns", "invitations", "email_messages", "negotiation_history",
+             "processed_inbound", "audit_log", "kv"]
+
+
 @pytest.fixture
 def env(tmp_path, monkeypatch):
-    db.set_db_path(str(tmp_path / "test.db"))
-    db.init_db()
+    if PG_URL:   # run the same tests against a real Postgres (e.g. a Neon test branch)
+        db.set_db_path(None)
+        monkeypatch.setattr(settings, "database_url", PG_URL)
+        db.init_db()
+        with db.tx() as conn:
+            conn.execute("TRUNCATE " + ", ".join(PG_TABLES) + " RESTART IDENTITY CASCADE")
+    else:
+        db.set_db_path(str(tmp_path / "test.db"))
+        db.init_db()
     gm = FakeGmail()
     fc = FakeClassifier()
     clock = Clock()

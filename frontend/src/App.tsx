@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useState } from "react";
-import { ago, api, inr, when, type AppStatus, type Campaign, type Counts, type EmailRow, type Invitation } from "./api";
+import { AuthError, ago, api, inr, when, type AppStatus, type Campaign, type Counts, type EmailRow, type Invitation } from "./api";
 import Upload from "./components/Upload";
+import Login from "./components/Login";
 import { InvitationDrawer, TrackingTable } from "./components/Tracking";
 import { CampaignSummary, EmailActivity } from "./components/Activity";
 import { Button, Card, Stat } from "./components/ui";
@@ -8,7 +9,20 @@ import { Button, Card, Stat } from "./components/ui";
 type Tab = "overview" | "upload" | "creators" | "emails" | "summary";
 const TABS: [Tab, string][] = [["overview", "Overview"], ["upload", "New campaign"], ["creators", "Creators"], ["emails", "Email activity"], ["summary", "Summary"]];
 
+interface Session { auth_required: boolean; logged_in: boolean; misconfigured: boolean }
+
 export default function App() {
+  const [session, setSession] = useState<Session | null>(null);
+  const loadSession = useCallback(() => {
+    api.get<Session>("/api/session").then(setSession).catch(() => setSession({ auth_required: false, logged_in: true, misconfigured: false }));
+  }, []);
+  useEffect(loadSession, [loadSession]);
+  if (!session) return null;
+  if (!session.logged_in) return <Login onDone={loadSession} misconfigured={session.misconfigured} />;
+  return <Dashboard authRequired={session.auth_required} onLoggedOut={loadSession} />;
+}
+
+function Dashboard({ authRequired, onLoggedOut }: { authRequired: boolean; onLoggedOut: () => void }) {
   const [tab, setTab] = useState<Tab>("overview");
   const [status, setStatus] = useState<AppStatus | null>(null);
   const [campaigns, setCampaigns] = useState<Campaign[]>([]);
@@ -36,11 +50,29 @@ export default function App() {
       setStatus(s); setCampaigns(c); setCounts(d); setInvitations(inv); setEmails(em);
       setRefreshKey((k) => k + 1);
     } catch (e) {
+      if (e instanceof AuthError) { onLoggedOut(); return; }
       setBanner(`Backend unreachable: ${(e as Error).message}`);
     }
-  }, [campaignId]);
+  }, [campaignId, onLoggedOut]);
 
   useEffect(() => { refresh(); const t = setInterval(refresh, 5000); return () => clearInterval(t); }, [refresh]);
+
+  // Serverless hosting (Vercel) has no background poller: while the dashboard is open it
+  // drives the monitoring cycle itself. The server-side lease prevents overlapping cycles.
+  const serverless = !!status?.serverless;
+  const pollEvery = (status?.poll_interval_seconds || 30) * 1000;
+  useEffect(() => {
+    if (!serverless) return;
+    const run = () => api.post("/api/tick").catch(() => undefined);
+    run();
+    const t = setInterval(run, pollEvery);
+    return () => clearInterval(t);
+  }, [serverless, pollEvery]);
+
+  async function logout() {
+    await api.post("/api/logout").catch(() => undefined);
+    onLoggedOut();
+  }
 
   useEffect(() => {
     const p = new URLSearchParams(window.location.search);
@@ -84,6 +116,7 @@ export default function App() {
             {status?.gmail_connected
               ? <Button variant="ghost" onClick={checkNow} disabled={checking}>{checking ? "Checking…" : "Check inbox now"}</Button>
               : status?.gmail_configured && <a href="/api/auth/google/start" className="rounded-lg bg-leaf-600 px-3.5 py-2 text-sm font-medium text-white hover:bg-leaf-700">Connect Gmail</a>}
+            {authRequired && <Button variant="ghost" onClick={logout}>Sign out</Button>}
           </div>
         </div>
         <nav className="mx-auto flex max-w-7xl gap-1 overflow-x-auto px-4 sm:px-6">
@@ -149,7 +182,7 @@ export default function App() {
                 </Card>
                 <Card title="System">
                   <dl className="grid grid-cols-[1fr_auto] gap-y-1.5 text-sm">
-                    <dt className="text-ink-500">Inbox polling</dt><dd>every {status?.poll_interval_seconds}s</dd>
+                    <dt className="text-ink-500">Inbox polling</dt><dd>every {status?.poll_interval_seconds}s{status?.serverless ? " (while open)" : ""}</dd>
                     <dt className="text-ink-500">Reminder after</dt><dd>{status?.reminder_interval_minutes} min</dd>
                     <dt className="text-ink-500">Processing window</dt><dd>{status?.campaign_deadline_minutes} min</dd>
                     <dt className="text-ink-500">Last monitor run</dt><dd>{ago(status?.last_tick?.at)}</dd>

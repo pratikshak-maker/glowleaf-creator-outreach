@@ -1,7 +1,12 @@
-"""SQLite persistence layer (stdlib sqlite3, explicit transactions)."""
+"""Persistence layer: SQLite locally, Postgres (e.g. Neon) when DATABASE_URL is postgres://...
+
+Application code writes SQLite-flavoured SQL with `?` placeholders; for Postgres the few
+dialect differences are translated here so both backends run the same queries.
+"""
 from __future__ import annotations
 
 import json
+import re
 import sqlite3
 import threading
 from contextlib import contextmanager
@@ -12,6 +17,7 @@ from .config import settings
 
 _lock = threading.RLock()
 _db_path_override: str | None = None
+_pg_conn = None
 
 
 def utcnow() -> str:
@@ -28,7 +34,7 @@ def parse_ts(value: str | None) -> datetime | None:
 
 
 def set_db_path(path: str) -> None:
-    """Used by tests to point at a temporary database."""
+    """Used by tests to point at a temporary SQLite database."""
     global _db_path_override
     _db_path_override = path
 
@@ -36,6 +42,56 @@ def set_db_path(path: str) -> None:
 def db_path() -> str:
     return _db_path_override or settings.db_path
 
+
+def is_postgres() -> bool:
+    return _db_path_override is None and settings.database_url.startswith(("postgres://", "postgresql://"))
+
+
+# ---------------------------------------------------------------- Postgres adapter
+
+_INSERT_IGNORE = re.compile(r"^\s*INSERT OR IGNORE INTO", re.I)
+
+
+def _pg_sql(sql: str) -> str:
+    ignore = bool(_INSERT_IGNORE.match(sql))
+    if ignore:
+        sql = _INSERT_IGNORE.sub("INSERT INTO", sql, count=1)
+    sql = sql.replace("%", "%%").replace("?", "%s")
+    if ignore:
+        sql = sql.rstrip().rstrip(";")
+        if " RETURNING " in sql.upper():
+            head, tail = re.split(r"(?i)\sRETURNING\s", sql, maxsplit=1)
+            sql = f"{head} ON CONFLICT DO NOTHING RETURNING {tail}"
+        else:
+            sql += " ON CONFLICT DO NOTHING"
+    return sql
+
+
+class _PgConn:
+    """Gives a psycopg connection the small sqlite3-like surface the app uses."""
+
+    def __init__(self, raw):
+        self.raw = raw
+
+    def execute(self, sql: str, params: tuple | dict = ()):
+        cur = self.raw.cursor()
+        cur.execute(_pg_sql(sql), params or None)
+        return cur
+
+
+def _pg() -> "_PgConn":
+    global _pg_conn
+    import psycopg
+    from psycopg.rows import dict_row
+
+    if _pg_conn is None or _pg_conn.raw.closed or _pg_conn.raw.broken:
+        raw = psycopg.connect(settings.database_url, autocommit=True, row_factory=dict_row,
+                              connect_timeout=15, prepare_threshold=None)
+        _pg_conn = _PgConn(raw)
+    return _pg_conn
+
+
+# ---------------------------------------------------------------- SQLite
 
 def _connect() -> sqlite3.Connection:
     conn = sqlite3.connect(db_path(), timeout=30, isolation_level=None, check_same_thread=False)
@@ -47,9 +103,14 @@ def _connect() -> sqlite3.Connection:
 
 
 @contextmanager
-def tx() -> Iterator[sqlite3.Connection]:
-    """A serialised write transaction. Rolls back on any exception."""
+def tx() -> Iterator[Any]:
+    """A write transaction. Rolls back on any exception."""
     with _lock:
+        if is_postgres():
+            conn = _pg()
+            with conn.raw.transaction():
+                yield conn
+            return
         conn = _connect()
         try:
             conn.execute("BEGIN IMMEDIATE")
@@ -64,6 +125,16 @@ def tx() -> Iterator[sqlite3.Connection]:
 
 def query(sql: str, params: tuple | dict = ()) -> list[dict[str, Any]]:
     with _lock:
+        if is_postgres():
+            try:
+                return [dict(r) for r in _pg().execute(sql, params).fetchall()]
+            except Exception as exc:
+                import psycopg
+                if isinstance(exc, psycopg.OperationalError):  # stale serverless connection: retry once
+                    global _pg_conn
+                    _pg_conn = None
+                    return [dict(r) for r in _pg().execute(sql, params).fetchall()]
+                raise
         conn = _connect()
         try:
             return [dict(r) for r in conn.execute(sql, params).fetchall()]
@@ -207,6 +278,15 @@ CREATE TABLE IF NOT EXISTS kv (
 
 def init_db() -> None:
     with _lock:
+        if is_postgres():
+            conn = _pg()
+            schema = SCHEMA.replace("INTEGER PRIMARY KEY AUTOINCREMENT", "BIGSERIAL PRIMARY KEY")
+            schema = re.sub(r"--[^\n]*", "", schema)   # drop SQL comments
+            for stmt in [x.strip() for x in schema.split(";") if x.strip()]:
+                conn.raw.execute(stmt)
+            conn.raw.execute("UPDATE email_messages SET body = NULL WHERE direction = 'INBOUND' "
+                             "AND delivery_status = 'UNMATCHED' AND body IS NOT NULL AND body != ''")
+            return
         conn = _connect()
         try:
             conn.executescript(SCHEMA)
@@ -217,7 +297,7 @@ def init_db() -> None:
             conn.close()
 
 
-def audit(conn: sqlite3.Connection, action: str, *, actor: str = "system", campaign_id: str | None = None,
+def audit(conn: Any, action: str, *, actor: str = "system", campaign_id: str | None = None,
           invite_id: str | None = None, details: Any = None) -> None:
     conn.execute(
         "INSERT INTO audit_log(ts, actor, action, campaign_id, invite_id, details) VALUES (?,?,?,?,?,?)",

@@ -107,13 +107,18 @@ export interface AppStatus {
   reminder_interval_minutes: number;
   campaign_deadline_minutes: number;
   scheduler_enabled: boolean;
+  serverless: boolean;
   last_tick: { at: string; errors: string[]; inbound_processed?: number } | null;
   last_classifier_error: string | null;
 }
 
+export class AuthError extends Error {}
+
 async function handle<T>(res: Response): Promise<T> {
   const text = await res.text();
-  const data = text ? JSON.parse(text) : null;
+  let data: any = null;
+  try { data = text ? JSON.parse(text) : null; } catch { data = { detail: text.slice(0, 200) }; }
+  if (res.status === 401) throw new AuthError((data && data.detail) || "Login required");
   if (!res.ok && res.status !== 422) {
     throw new Error((data && (data.detail || data.message)) || `Request failed (${res.status})`);
   }
@@ -121,10 +126,11 @@ async function handle<T>(res: Response): Promise<T> {
 }
 
 export const api = {
-  get: <T,>(path: string) => fetch(path).then((r) => handle<T>(r)),
+  get: <T,>(path: string) => fetch(path, { credentials: "same-origin" }).then((r) => handle<T>(r)),
   post: <T,>(path: string, body?: unknown) =>
     fetch(path, {
       method: "POST",
+      credentials: "same-origin",
       headers: body ? { "Content-Type": "application/json" } : undefined,
       body: body ? JSON.stringify(body) : undefined,
     }).then((r) => handle<T>(r)),
@@ -132,7 +138,7 @@ export const api = {
     const fd = new FormData();
     fd.append("file", file);
     Object.entries(extra).forEach(([k, v]) => fd.append(k, v));
-    return fetch(path, { method: "POST", body: fd }).then((r) => handle<T>(r));
+    return fetch(path, { method: "POST", body: fd, credentials: "same-origin" }).then((r) => handle<T>(r));
   },
 };
 

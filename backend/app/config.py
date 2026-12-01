@@ -60,6 +60,7 @@ class Settings:
     sender_name: str = field(default_factory=lambda: _str("SENDER_NAME", "Glowleaf Team"))
     app_base_url: str = field(default_factory=lambda: _str("APP_BASE_URL", "http://localhost:3000"))
     session_secret: str = field(default_factory=lambda: _str("SESSION_SECRET", "dev-insecure-secret"))
+    database_url: str = field(default_factory=lambda: _str("DATABASE_URL", "sqlite:///./glowleaf.db"))
     db_path: str = field(default_factory=lambda: _db_path(_str("DATABASE_URL", "sqlite:///./glowleaf.db")))
     poll_interval_seconds: int = field(default_factory=lambda: _int("POLL_INTERVAL_SECONDS", 30))
     reminder_interval_minutes: float = field(default_factory=lambda: _float("REMINDER_INTERVAL_MINUTES", 30))
@@ -68,9 +69,15 @@ class Settings:
         default_factory=lambda: _float("CLASSIFICATION_MIN_CONFIDENCE", 0.6)
     )
     send_min_interval_seconds: float = field(default_factory=lambda: _float("SEND_MIN_INTERVAL_SECONDS", 1.0))
+    # Vercel sets VERCEL=1. Serverless: no background thread, no local disk.
+    serverless: bool = field(default_factory=lambda: bool(_str("VERCEL")))
     scheduler_enabled: bool = field(
-        default_factory=lambda: _str("SCHEDULER_ENABLED", "true").lower() not in ("0", "false", "no")
+        default_factory=lambda: not _str("VERCEL") and
+        _str("SCHEDULER_ENABLED", "true").lower() not in ("0", "false", "no")
     )
+    dashboard_password: str = field(default_factory=lambda: _str("DASHBOARD_PASSWORD"))
+    cron_secret: str = field(default_factory=lambda: _str("CRON_SECRET"))
+    max_inbound_per_tick: int = field(default_factory=lambda: _int("MAX_INBOUND_PER_TICK", 8))
 
     @property
     def gmail_configured(self) -> bool:

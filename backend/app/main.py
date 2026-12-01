@@ -10,13 +10,13 @@ from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any
 
-from fastapi import FastAPI, File, Form, HTTPException, UploadFile
+from fastapi import FastAPI, File, Form, HTTPException, Request, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
-from . import db, outreach
+from . import auth, db, outreach
 from .config import GMAIL_SCOPES, PROJECT_DIR, settings
 from .excel_validator import is_valid_email, is_placeholder_email
 from .gmail_client import GmailError, get_gmail, get_refresh_token, is_connected
@@ -37,9 +37,20 @@ def _poller() -> None:
             log.exception("Poller tick failed")
 
 
+_db_ready = False
+
+
+def ensure_db() -> None:
+    """Create tables once per process. Serverless runtimes may skip lifespan events."""
+    global _db_ready
+    if not _db_ready:
+        db.init_db()
+        _db_ready = True
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    db.init_db()
+    ensure_db()
     thread = None
     if settings.scheduler_enabled:
         thread = threading.Thread(target=_poller, name="glowleaf-poller", daemon=True)
@@ -52,6 +63,64 @@ app = FastAPI(title="Glowleaf Creator Outreach", lifespan=lifespan)
 app.add_middleware(CORSMiddleware, allow_origins=[settings.app_base_url, "http://localhost:3000",
                                                    "http://127.0.0.1:3000"],
                    allow_methods=["*"], allow_headers=["*"])
+
+
+@app.middleware("http")
+async def guard(request: Request, call_next):
+    path = request.url.path
+    if path.startswith("/api/"):
+        try:
+            ensure_db()
+        except Exception as exc:
+            log.exception("Database unavailable")
+            return JSONResponse(status_code=503, content={"detail": f"Database unavailable: {exc}"})
+        if path in auth.CRON_PATHS:
+            if not auth.cron_authorized(request):
+                return JSONResponse(status_code=401, content={"detail": "Invalid cron secret"})
+        elif path not in auth.PUBLIC_PATHS:
+            if auth.misconfigured():
+                return JSONResponse(status_code=503, content={
+                    "detail": "DASHBOARD_PASSWORD is not set on this deployment; refusing to expose Gmail sending."})
+            if not auth.is_logged_in(request):
+                return JSONResponse(status_code=401, content={"detail": "Login required"})
+    return await call_next(request)
+
+
+# ---------------------------------------------------------------------------- auth
+
+class Login(BaseModel):
+    password: str
+
+
+@app.get("/api/session")
+def session(request: Request) -> dict:
+    return {"auth_required": auth.auth_required(), "logged_in": auth.is_logged_in(request),
+            "misconfigured": auth.misconfigured()}
+
+
+@app.post("/api/login")
+def login(payload: Login, request: Request):
+    if not auth.check_password(payload.password):
+        db.audit_now("LOGIN_FAILED", actor="dashboard")
+        raise HTTPException(401, "Wrong password")
+    resp = JSONResponse({"ok": True})
+    resp.set_cookie(auth.COOKIE, auth.make_token(), max_age=auth.SESSION_SECONDS, httponly=True,
+                    secure=request.url.scheme == "https" or settings.serverless, samesite="lax", path="/")
+    db.audit_now("LOGIN", actor="manager")
+    return resp
+
+
+@app.post("/api/logout")
+def logout():
+    resp = JSONResponse({"ok": True})
+    resp.delete_cookie(auth.COOKIE, path="/")
+    return resp
+
+
+@app.api_route("/api/cron/tick", methods=["GET", "POST"])
+def cron_tick():
+    """For Vercel Cron or an external pinger (needs CRON_SECRET)."""
+    return outreach.tick()
 
 
 # ---------------------------------------------------------------------------- status
@@ -74,6 +143,7 @@ def status() -> dict:
         "reminder_interval_minutes": settings.reminder_interval_minutes,
         "campaign_deadline_minutes": settings.campaign_deadline_minutes,
         "scheduler_enabled": settings.scheduler_enabled,
+        "serverless": settings.serverless,
         "last_tick": json.loads(last_tick) if last_tick else None,
         "last_classifier_error": db.kv_get("last_classifier_error"),
     }
@@ -192,7 +262,12 @@ async def launch(file: UploadFile = File(...), confirm: str = Form("")):
         raise HTTPException(409, str(exc))
     if not res["ok"]:
         return JSONResponse(status_code=422, content=res)
-    threading.Thread(target=outreach.launch_campaign, args=(res["campaign_id"],), daemon=True).start()
+    if settings.serverless:
+        # No background threads on serverless: send the invitations within this request.
+        # Anything not finished is resumed by the next monitoring cycle (campaign stays LAUNCHING).
+        outreach.launch_campaign(res["campaign_id"])
+    else:
+        threading.Thread(target=outreach.launch_campaign, args=(res["campaign_id"],), daemon=True).start()
     return res
 
 

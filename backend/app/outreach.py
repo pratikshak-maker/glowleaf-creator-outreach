@@ -188,10 +188,11 @@ def send_tracked(*, idem_key: str, kind: str, to: str, subject: str, body: str, 
             cur = conn.execute(
                 "INSERT INTO email_messages(rfc_message_id, thread_id, invite_id, campaign_id, sender, recipient, subject, "
                 "body, in_reply_to, references_hdr, direction, kind, idempotency_key, delivery_status, attempts, "
-                "timestamp, updated_at) VALUES (?,?,?,?,?,?,?,?,?,?, 'OUTBOUND', ?, ?, 'PENDING', 0, ?, ?)",
+                "timestamp, updated_at) VALUES (?,?,?,?,?,?,?,?,?,?, 'OUTBOUND', ?, ?, 'PENDING', 0, ?, ?) RETURNING id",
                 (rfc_id, thread_id, invite_id, campaign_id, settings.sender_email or db.kv_get("gmail_email"), to,
                  subject, body, in_reply_to, references, kind, idem_key, now, now))
-            row = dict(conn.execute("SELECT * FROM email_messages WHERE id = ?", (cur.lastrowid,)).fetchone())
+            new_id = dict(cur.fetchone())["id"]
+            row = dict(conn.execute("SELECT * FROM email_messages WHERE id = ?", (new_id,)).fetchone())
             previously_attempted = False
         else:
             previously_attempted = row["attempts"] > 0 or row["delivery_status"] == "PENDING"
@@ -351,6 +352,8 @@ def process_inbox() -> int:
     gmail = get_gmail()
     handled = 0
     for ref in gmail.list_inbox_message_ids():
+        if handled >= settings.max_inbound_per_tick:
+            break  # keep each cycle short (serverless time limits); the rest are picked up next cycle
         gid = ref["id"]
         if db.query_one("SELECT 1 AS x FROM processed_inbound WHERE gmail_message_id=?", (gid,)):
             continue
@@ -707,6 +710,32 @@ def tick() -> dict[str, Any]:
         report["errors"].append("Gmail not connected")
         db.kv_set("last_tick", json.dumps(report))
         return report
+    if not acquire_lease("tick", seconds=120):
+        report["skipped"] = "another monitoring cycle is running"
+        return report
+    try:
+        return _tick_locked(report)
+    finally:
+        release_lease("tick")
+
+
+def acquire_lease(name: str, seconds: int) -> bool:
+    """Cross-process mutex stored in the DB (works on SQLite and Postgres, and across serverless instances)."""
+    now = _ts(datetime.now(timezone.utc))
+    until = _ts(datetime.now(timezone.utc) + timedelta(seconds=seconds))
+    with db.tx() as conn:
+        row = conn.execute(
+            "INSERT INTO kv(key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value "
+            "WHERE kv.value IS NULL OR kv.value < ? RETURNING key", (f"lease:{name}", until, now)).fetchone()
+    return row is not None
+
+
+def release_lease(name: str) -> None:
+    with db.tx() as conn:
+        conn.execute("DELETE FROM kv WHERE key = ?", (f"lease:{name}",))
+
+
+def _tick_locked(report: dict[str, Any]) -> dict[str, Any]:
     with engine_lock:
         # Resume campaigns interrupted mid-launch (e.g. server restart).
         for camp in db.query("SELECT campaign_id FROM campaigns WHERE status='LAUNCHING'"):
